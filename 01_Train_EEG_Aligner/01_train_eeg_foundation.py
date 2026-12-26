@@ -891,6 +891,12 @@ def evaluate_split(model, row_indices, split_name="Val"):
 
 
 def train_eeg_foundation():
+    if os.environ.get("EEG3D_SKIP_EXISTING", "0") == "1" and os.path.exists(CKPT_PATH):
+        ck_prev = torch.load(CKPT_PATH, map_location="cpu", weights_only=False)
+        if ck_prev.get("config", {}).get("clip_target_mode") == "openclip_vit_h14_real":
+            print(f"[✓] EEG3D_SKIP_EXISTING=1 -> Reusing validated checkpoint at {CKPT_PATH} (Epoch {ck_prev['epoch']})", flush=True)
+            return
+
     model = MorletConformerGRL(
         n_ch=CFG.N_CH,
         n_classes=N_CLASSES,

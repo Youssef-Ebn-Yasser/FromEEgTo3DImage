@@ -439,20 +439,52 @@ class OneStepEEGGenerator:
             except Exception as e:
                 print(f"[!] SanaSprint unavailable ({e}); trying SD-Turbo + IP-Adapter...", flush=True)
 
-        # Primary 1-Step Continuous EEG-Visual Conditioning: SD-Turbo + h94/IP-Adapter
+        # Primary 1-Step Continuous EEG-Visual Conditioning (1024-D OpenCLIP ViT-H/14 compatible):
+        #   Option 1: SD 1.5 (768 cross-attn) + ByteDance/Hyper-SD 1-Step LoRA + ip-adapter_sd15.safetensors (~3.5 GB VRAM)
+        #   Option 2: SDXL-Turbo + ip-adapter_sdxl_vit-h.safetensors
+        if backend in ("auto_sd_turbo", "hyper_sd15"):
+            try:
+                from diffusers import StableDiffusionPipeline, TCDScheduler
+                from transformers import CLIPVisionModelWithProjection
+                from huggingface_hub import hf_hub_download
+                print("[+] Loading 1-Step `SD1.5 + ByteDance/Hyper-SD` + `h94/IP-Adapter` (`ip-adapter_sd15.safetensors`)...", flush=True)
+                img_enc = CLIPVisionModelWithProjection.from_pretrained(
+                    "h94/IP-Adapter", subfolder="models/image_encoder", torch_dtype=torch.float16
+                ).to(DEVICE).eval()
+                pipe = StableDiffusionPipeline.from_pretrained(
+                    "runwayml/stable-diffusion-v1-5", image_encoder=img_enc, torch_dtype=torch.float16, safety_checker=None
+                ).to(DEVICE)
+                pipe.scheduler = TCDScheduler.from_config(pipe.scheduler.config)
+                lora_p = hf_hub_download(repo_id="ByteDance/Hyper-SD", filename="Hyper-SD15-1step-lora.safetensors")
+                pipe.load_lora_weights(lora_p)
+                pipe.fuse_lora()
+                pipe.load_ip_adapter(
+                    "h94/IP-Adapter", subfolder="models", weight_name="ip-adapter_sd15.safetensors", image_encoder_folder=None
+                )
+                pipe.set_ip_adapter_scale(CFG.IP_ADAPTER_SCALE)
+                self.pipe = pipe
+                self.mode_used = "hyper_sd15_ip_adapter_1step"
+                return
+            except Exception as e:
+                print(f"[!] Hyper-SD15 + IP-Adapter failed ({e}); trying SDXL-Turbo + ip-adapter_sdxl_vit-h...", flush=True)
+
         try:
-            from diffusers import AutoPipelineForText2Image, EulerAncestralDiscreteScheduler
-            print("[+] Loading `stabilityai/sd-turbo` + `h94/IP-Adapter` (1-step visual embeds)...", flush=True)
+            from diffusers import AutoPipelineForText2Image, AutoencoderTiny
+            from transformers import CLIPVisionModelWithProjection
+            print("[+] Loading 1-Step `stabilityai/sdxl-turbo` + `ip-adapter_sdxl_vit-h.safetensors`...", flush=True)
+            img_enc = CLIPVisionModelWithProjection.from_pretrained(
+                "h94/IP-Adapter", subfolder="models/image_encoder", torch_dtype=torch.float16
+            ).to(DEVICE).eval()
+            vae = AutoencoderTiny.from_pretrained("madebyollin/taesdxl", torch_dtype=torch.float16).to(DEVICE)
             pipe = AutoPipelineForText2Image.from_pretrained(
-                "stabilityai/sd-turbo", torch_dtype=torch.float16, variant="fp16"
+                "stabilityai/sdxl-turbo", image_encoder=img_enc, vae=vae, torch_dtype=torch.float16, variant="fp16"
             ).to(DEVICE)
-            pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(pipe.scheduler.config, timestep_spacing="trailing")
             pipe.load_ip_adapter(
-                "h94/IP-Adapter", subfolder="models", weight_name="ip-adapter_sd15.bin", image_encoder_folder="models/image_encoder"
+                "h94/IP-Adapter", subfolder="sdxl_models", weight_name="ip-adapter_sdxl_vit-h.safetensors", image_encoder_folder=None
             )
             pipe.set_ip_adapter_scale(CFG.IP_ADAPTER_SCALE)
             self.pipe = pipe
-            self.mode_used = "sd_turbo_ip_adapter_1step"
+            self.mode_used = "sdxl_turbo_ip_adapter_1step"
         except Exception as e:
             print(f"[!] Diffusers 1-step weights unavailable ({e}); using clean procedural fallback renderer.", flush=True)
             self.pipe = None
@@ -496,12 +528,12 @@ class OneStepEEGGenerator:
             )
             return out.images[0]
 
-        # SD-Turbo + IP-Adapter 1-Step using direct 1024-D EEG CLIP embedding
+        # 1-Step IP-Adapter generation using direct 1024-D EEG CLIP embedding
         if ip_scale is not None:
             self.pipe.set_ip_adapter_scale(ip_scale)
-        # Expected shape by diffusers IP-Adapter without CFG: (batch=1, num_images=1, dim=1024)
         pos_emb = eeg_clip_scaled.to(device=DEVICE, dtype=torch.float16).view(1, 1, -1)
         gen = torch.Generator(DEVICE).manual_seed(seed)
+        extra_kw = {"eta": 1.0} if self.mode_used == "hyper_sd15_ip_adapter_1step" else {}
         try:
             out = self.pipe(
                 prompt=prompt,
@@ -511,9 +543,9 @@ class OneStepEEGGenerator:
                 height=CFG.IMG_RES,
                 width=CFG.IMG_RES,
                 generator=gen,
+                **extra_kw,
             )
         except Exception:
-            # Compatibility fallback for diffusers versions expecting 2D (1, 1024)
             out = self.pipe(
                 prompt=prompt,
                 ip_adapter_image_embeds=[pos_emb.squeeze(1)],
@@ -522,6 +554,7 @@ class OneStepEEGGenerator:
                 height=CFG.IMG_RES,
                 width=CFG.IMG_RES,
                 generator=gen,
+                **extra_kw,
             )
         return out.images[0]
 
@@ -625,7 +658,7 @@ class Fast3DReconstructor:
             install_torchmcubes_shim()
             from tsr.system import TSR
             print("[+] Loading `stabilityai/TripoSR` fast feed-forward 3D generator...", flush=True)
-            self.model = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", cache_dir=None).to(DEVICE)
+            self.model = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt").to(DEVICE)
             self.mode_used = "triposr_fast_3d"
         except Exception as e:
             print(f"[!] TripoSR unavailable ({e}); using fast RGB-D volumetric relief `.obj` builder.", flush=True)
