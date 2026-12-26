@@ -173,11 +173,40 @@ HUMAN_NAMES = {
 
 
 def find_eeg_and_split_files():
-    roots = [CFG.DATA_ROOT, "/kaggle/input", "./data", "../data", "."]
+    """Finds EEGCVPR40 .pth files immediately without walking ImageNet's 1.2M images."""
+    direct_roots = [
+        CFG.DATA_ROOT,
+        "/kaggle/input/datasets/evolutionaw/eegcvpr40/data",
+        "/kaggle/input/datasets/evolutionaw/eegcvpr40",
+        "/kaggle/input/eegcvpr40/data",
+        "/kaggle/input/eegcvpr40",
+        "./data",
+        "../data",
+        ".",
+    ]
     pths = []
-    for r in roots:
+    for r in direct_roots:
         if os.path.exists(r):
-            pths.extend(glob.glob(os.path.join(r, "**", "*.pth"), recursive=True))
+            pths = glob.glob(os.path.join(r, "**", "*.pth"), recursive=True)
+            eeg_cands = [p for p in pths if "split" not in os.path.basename(p).lower() and os.path.getsize(p) > 50 * 1024 * 1024]
+            if eeg_cands:
+                break
+
+    # Shallow BFS fallback up to depth 4 (skipping giant ImageNet directories)
+    if not pths and os.path.exists("/kaggle/input"):
+        queue = [("/kaggle/input", 0)]
+        while queue:
+            cur, depth = queue.pop(0)
+            try:
+                for e in os.scandir(cur):
+                    low = e.name.lower()
+                    if e.is_file() and low.endswith(".pth"):
+                        pths.append(e.path)
+                    elif e.is_dir() and depth < 4 and "imagenet" not in low and "cls-loc" not in low and not (e.name.startswith("n0") and len(e.name) == 9):
+                        queue.append((e.path, depth + 1))
+            except Exception:
+                continue
+
     if not pths:
         return None, None
     bn = os.path.basename
@@ -244,6 +273,7 @@ def resolve_image_paths_fast(uniq_ids, names):
 
 
 def load_eeg_dataset():
+    print("[Data 1/4] Locating EEGCVPR40 .pth files...", flush=True)
     eeg_file, split_file = find_eeg_and_split_files()
     if eeg_file is None:
         print("[!] EEGCVPR40 .pth not found — generating structured synthetic EEG benchmark for dry-run.", flush=True)
@@ -251,6 +281,7 @@ def load_eeg_dataset():
 
     print(f"[✓] EEG Data File : {eeg_file}", flush=True)
     print(f"[✓] Split File    : {split_file}", flush=True)
+    print("[Data 2/4] Loading EEG tensors into RAM...", flush=True)
     raw = torch.load(eeg_file, map_location="cpu", weights_only=False)
     names = raw["images"]
     records = raw["dataset"]
@@ -273,9 +304,11 @@ def load_eeg_dataset():
     IMG = np.array(img_ids, dtype=np.int64)
     SUB = np.array(subjs, dtype=np.int64)
 
+    print("[Data 3/4] Resolving ImageNet ground-truth image paths...", flush=True)
     uniq_raw = sorted(set(IMG.tolist()))
     img_paths = resolve_image_paths_fast(uniq_raw, names)
     has_real_imgs = sum(1 for v in img_paths.values() if v is not None) > 0
+    print(f"[Data 4/4] Assigning '{CFG.SPLIT_MODE}' split ({len(uniq_raw)} unique images)...", flush=True)
 
     rows_by_img = defaultdict(list)
     for r, im in enumerate(IMG):
