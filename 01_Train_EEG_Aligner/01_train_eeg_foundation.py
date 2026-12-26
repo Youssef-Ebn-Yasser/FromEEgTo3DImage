@@ -190,31 +190,57 @@ def find_eeg_and_split_files():
     return eeg_file, split_file
 
 
-def build_image_index(needed_stems):
-    """Scans ImageNet / Kaggle dataset roots once to map image stems -> paths without slow per-image globs."""
-    needed = set(needed_stems)
-    found = {}
-    search_roots = [CFG.IMAGE_DIR, "/kaggle/input"]
-    img_exts = {".jpeg", ".jpg", ".png", ".webp"}
-    for root in search_roots:
-        if not root or not os.path.exists(root):
-            continue
-        for dp, _, fns in os.walk(root):
-            for fn in fns:
-                stem, ext = os.path.splitext(fn)
-                if ext.lower() in img_exts and stem in needed and stem not in found:
-                    found[stem] = os.path.join(dp, fn)
-                    if len(found) == len(needed):
-                        return found
-    return found
+def find_imagenet_train_root():
+    """Finds ImageNet train root in <1s without walking 1.28M files."""
+    candidates = [
+        CFG.IMAGE_DIR,
+        "/kaggle/input/competitions/imagenet-object-localization-challenge/ILSVRC/Data/CLS-LOC/train",
+        "/kaggle/input/imagenet-object-localization-challenge/ILSVRC/Data/CLS-LOC/train",
+        "/kaggle/input/imagenet-object-localization-challenge/ILSVRC/Data/CLS-LOC/val",
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    # Shallow BFS up to depth 5 looking for synset folders like n02106662
+    if os.path.exists("/kaggle/input"):
+        queue = [("/kaggle/input", 0)]
+        while queue:
+            cur, depth = queue.pop(0)
+            try:
+                entries = [e for e in os.scandir(cur) if e.is_dir()]
+            except Exception:
+                continue
+            names_here = {e.name for e in entries}
+            if any(n.startswith("n0") and len(n) == 9 for n in names_here):
+                return cur
+            if depth < 5:
+                for e in entries:
+                    queue.append((e.path, depth + 1))
+    return None
 
 
-def resolve_image_path(img_name, img_index):
-    if CFG.IMAGE_DIR and os.path.exists(CFG.IMAGE_DIR):
-        p = os.path.join(CFG.IMAGE_DIR, img_name.split("_")[0], img_name + ".JPEG")
-        if os.path.exists(p):
-            return p
-    return img_index.get(img_name, None)
+def resolve_image_paths_fast(uniq_ids, names):
+    """Resolves ImageNet image paths in O(1) per image using synset subfolders."""
+    im_root = find_imagenet_train_root()
+    img_paths = {}
+    if im_root is None:
+        return {u: None for u in uniq_ids}
+    print(f"[✓] ImageNet Root : {im_root}", flush=True)
+    for u in uniq_ids:
+        nm = names[u]
+        syn = nm.split("_")[0]
+        found = None
+        for ext in (".JPEG", ".jpg", ".jpeg", ".png"):
+            p1 = os.path.join(im_root, syn, nm + ext)
+            if os.path.exists(p1):
+                found = p1
+                break
+            p2 = os.path.join(im_root, nm + ext)
+            if os.path.exists(p2):
+                found = p2
+                break
+        img_paths[u] = found
+    return img_paths
 
 
 def load_eeg_dataset():
@@ -248,20 +274,7 @@ def load_eeg_dataset():
     SUB = np.array(subjs, dtype=np.int64)
 
     uniq_raw = sorted(set(IMG.tolist()))
-    # Fast direct check first; fall back to single-pass index if alternate Kaggle mount is used
-    img_paths = {}
-    missing_stems = []
-    for u in uniq_raw:
-        nm = names[u]
-        p = os.path.join(CFG.IMAGE_DIR, nm.split("_")[0], nm + ".JPEG") if os.path.exists(CFG.IMAGE_DIR) else None
-        if p and os.path.exists(p):
-            img_paths[u] = p
-        else:
-            missing_stems.append((u, nm))
-    if missing_stems:
-        idx_map = build_image_index([nm for _, nm in missing_stems])
-        for u, nm in missing_stems:
-            img_paths[u] = idx_map.get(nm, None)
+    img_paths = resolve_image_paths_fast(uniq_raw, names)
     has_real_imgs = sum(1 for v in img_paths.values() if v is not None) > 0
 
     rows_by_img = defaultdict(list)
