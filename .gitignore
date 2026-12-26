@@ -1,0 +1,27 @@
+# ==============================================================================
+# Git Ignore — Track Source Code (.py), README.md, LICENSE, and .gitignore
+# ==============================================================================
+__pycache__/
+**/__pycache__/
+*.pyc
+FromEEgTo3DImage_Runs/
+checkpoints/
+data/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.obj
+*.glb
+*.ply
+*.png
+*.jpg
+*.jpeg
+*.csv
+*.json
+*.zip
+*.log
+.env
+*secret*
+*token*
