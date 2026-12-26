@@ -450,8 +450,9 @@ def build_clipH_targets():
     if os.path.exists(CLIP_CACHE_PATH):
         try:
             c = torch.load(CLIP_CACHE_PATH, map_location="cpu", weights_only=False)
-            if c["emb"].shape[0] == M_ALL and c["emb"].shape[1] == CFG.CLIP_DIM:
-                print(f"[✓] Loaded cached OpenCLIP ViT-H/14 embeddings: {tuple(c['emb'].shape)}", flush=True)
+            valid_mode = (not HAS_REAL_IMGS) or (c.get("mode") == "openclip_vit_h14_real")
+            if valid_mode and c["emb"].shape[0] == M_ALL and c["emb"].shape[1] == CFG.CLIP_DIM:
+                print(f"[✓] Loaded cached OpenCLIP ViT-H/14 embeddings ({c.get('mode')}): {tuple(c['emb'].shape)}", flush=True)
                 return c["emb"], c["norms"], c["mode"]
         except Exception:
             pass
@@ -463,7 +464,15 @@ def build_clipH_targets():
             vis_enc = CLIPVisionModelWithProjection.from_pretrained(
                 "h94/IP-Adapter", subfolder="models/image_encoder", torch_dtype=torch.float16
             ).to(DEVICE).eval()
-            proc = CLIPImageProcessor.from_pretrained("h94/IP-Adapter", subfolder="models/image_encoder")
+            # h94/IP-Adapter models/image_encoder omits preprocessor_config.json -> build OpenCLIP ViT-H/14 processor explicitly
+            proc = CLIPImageProcessor(
+                do_resize=True, size={"shortest_edge": 224},
+                do_center_crop=True, crop_size={"height": 224, "width": 224},
+                do_rescale=True, rescale_factor=1.0 / 255.0,
+                do_normalize=True,
+                image_mean=[0.48145466, 0.4578275, 0.40821073],
+                image_std=[0.26862954, 0.26130258, 0.27577711],
+            )
             chunks = []
             t_clip0 = time.time()
             n_batches = (M_ALL + 63) // 64

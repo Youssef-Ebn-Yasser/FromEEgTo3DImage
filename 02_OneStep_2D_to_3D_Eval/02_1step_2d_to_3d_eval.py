@@ -37,10 +37,68 @@ import gc
 import math
 import json
 import time
+import types
 import random
 import warnings
 import subprocess
 from collections import defaultdict
+
+
+def ensure_kaggle_runtime_deps_preimport():
+    """
+    Runs BEFORE importing numpy/torch/diffusers so any NumPy 2.5 ABI mismatch
+    can be pinned safely (<2.3) and lightweight Kaggle deps install without
+    upgrading NumPy or breaking diffusers!
+    """
+    if not os.path.exists("/kaggle/working") or os.environ.get("EEG3D_DIFF_BACKEND", "auto_sd_turbo").lower() == "offline_fast":
+        return
+    print("[Setup 1/3] Verifying NumPy + Diffusers ABI compatibility on Kaggle...", flush=True)
+    probe = subprocess.run(
+        [sys.executable, "-c", "import numpy, scipy, diffusers; from diffusers import AutoPipelineForText2Image"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if probe.returncode != 0:
+        print("    [!] Detected NumPy/Diffusers ABI mismatch -> pinning `numpy>=2.0,<2.4` & upgrading diffusers/peft cleanly...", flush=True)
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "numpy>=2.0,<2.4", "--upgrade", "diffusers", "transformers", "accelerate", "peft"],
+            check=False,
+        )
+
+    print("[Setup 2/3] Checking Kaggle runtime packages (preserving NumPy ABI)...", flush=True)
+    pkgs = [
+        ("rembg", "rembg", True),         # --no-deps so rembg cannot bump numpy to 2.5.5
+        ("pymatting", "pymatting", True),
+        ("pooch", "pooch", True),
+        ("onnxruntime", "onnxruntime", False),
+        ("trimesh", "trimesh", False),
+        ("einops", "einops", False),
+        ("omegaconf", "omegaconf", False),
+        ("lpips", "lpips", False),
+    ]
+    for pip_name, mod_name, no_deps in pkgs:
+        chk = subprocess.run([sys.executable, "-c", f"import {mod_name}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if chk.returncode != 0:
+            print(f"    Installing {pip_name}...", flush=True)
+            cmd = [sys.executable, "-m", "pip", "install", "-q"]
+            if no_deps:
+                cmd.append("--no-deps")
+            else:
+                cmd.append("numpy>=2.0,<2.4")
+            cmd.append(pip_name)
+            subprocess.run(cmd, check=False)
+
+    if os.environ.get("EEG3D_3D_BACKEND", "auto_triposr").lower() == "auto_triposr":
+        tsr_dir = "/kaggle/working/TripoSR"
+        if not os.path.exists(tsr_dir):
+            print("[Setup 3/3] Cloning `VAST-AI-Research/TripoSR` for fast 3D reconstruction...", flush=True)
+            subprocess.run(["git", "clone", "-q", "https://github.com/VAST-AI-Research/TripoSR.git", tsr_dir], check=False)
+        else:
+            print("[Setup 3/3] [✓] `TripoSR` repository already present.", flush=True)
+        if os.path.exists(tsr_dir) and tsr_dir not in sys.path:
+            sys.path.insert(0, tsr_dir)
+
+
+ensure_kaggle_runtime_deps_preimport()
 
 import cv2
 import numpy as np
@@ -120,41 +178,6 @@ print(f"[✓] Mode         : {CFG.RUN_MODE} | TrialMode={CFG.TRIAL_MODE} | Steps
 print(f"[✓] Device       : {DEVICE} ({torch.cuda.get_device_name(0) if DEVICE.type == 'cuda' else 'CPU'})")
 print(f"[✓] Diff Backend : {CFG.DIFF_BACKEND} | 3D Backend={CFG.MESH_BACKEND} | Samples={CFG.N_GEN_SAMPLES}")
 print("-" * 80, flush=True)
-
-
-def ensure_kaggle_runtime_deps():
-    """Auto-installs lightweight Kaggle runtime packages & clones TripoSR if missing."""
-    if not os.path.exists("/kaggle/working") or CFG.DIFF_BACKEND == "offline_fast":
-        return
-    print("[Setup 1/2] Checking Kaggle dependencies...", flush=True)
-    pkgs = [("diffusers", "diffusers"), ("transformers", "transformers"), ("accelerate", "accelerate"),
-            ("rembg", "rembg"), ("onnxruntime", "onnxruntime"), ("trimesh", "trimesh"),
-            ("einops", "einops"), ("omegaconf", "omegaconf"), ("lpips", "lpips")]
-    missing = []
-    for pip_name, mod_name in pkgs:
-        try:
-            __import__(mod_name)
-        except Exception:
-            missing.append(pip_name)
-    if missing:
-        for i_p, pkg in enumerate(missing, 1):
-            print(f"    Installing [{i_p}/{len(missing)}] {pkg}...", flush=True)
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=False)
-    else:
-        print("    [✓] All Python packages already installed.", flush=True)
-
-    if CFG.MESH_BACKEND == "auto_triposr":
-        tsr_dir = "/kaggle/working/TripoSR"
-        if not os.path.exists(tsr_dir):
-            print("[Setup 2/2] Cloning `VAST-AI-Research/TripoSR` for fast 3D reconstruction...", flush=True)
-            subprocess.run(["git", "clone", "-q", "https://github.com/VAST-AI-Research/TripoSR.git", tsr_dir], check=False)
-        else:
-            print("[Setup 2/2] [✓] `TripoSR` repository already present.", flush=True)
-        if os.path.exists(tsr_dir) and tsr_dir not in sys.path:
-            sys.path.insert(0, tsr_dir)
-
-
-ensure_kaggle_runtime_deps()
 
 # ==============================================================================
 # 2. SELF-CONTAINED EEG MODEL LOADER (MATCHES CELL 1 EXACTLY)
@@ -562,6 +585,36 @@ def segment_foreground_white_bg(pil_img):
 # ==============================================================================
 # 6. FAST 3D MESH RECONSTRUCTION (TRIPOSR OR SYMMETRIC RELIEF FALLBACK)
 # ==============================================================================
+def install_torchmcubes_shim():
+    """Provides a pure scikit-image Marching Cubes shim when torchmcubes C++ extension is unavailable."""
+    try:
+        import torchmcubes  # noqa: F401
+        return True
+    except Exception:
+        pass
+    try:
+        from skimage.measure import marching_cubes as sk_marching_cubes
+        shim = types.ModuleType("torchmcubes")
+
+        def _marching_cubes(volume, threshold=0.0):
+            vol_np = volume.detach().float().cpu().numpy() if torch.is_tensor(volume) else np.asarray(volume, dtype=np.float32)
+            if vol_np.ndim == 4:
+                vol_np = vol_np.squeeze(0)
+            vmin, vmax = float(vol_np.min()), float(vol_np.max())
+            if vmax <= threshold or vmin >= threshold:
+                threshold = 0.5 * (vmin + vmax)
+            verts, faces, _, _ = sk_marching_cubes(vol_np, level=float(threshold))
+            dev = volume.device if torch.is_tensor(volume) else torch.device("cpu")
+            return torch.from_numpy(verts.copy()).float().to(dev), torch.from_numpy(faces.copy()).long().to(dev)
+
+        shim.marching_cubes = _marching_cubes
+        sys.modules["torchmcubes"] = shim
+        print("[✓] Enabled pure `skimage` Marching Cubes shim for TripoSR (zero CUDA compile needed).", flush=True)
+        return True
+    except Exception:
+        return False
+
+
 class Fast3DReconstructor:
     def __init__(self, backend="auto_triposr"):
         self.model = None
@@ -569,12 +622,13 @@ class Fast3DReconstructor:
         if backend == "geometric_fallback":
             return
         try:
+            install_torchmcubes_shim()
             from tsr.system import TSR
             print("[+] Loading `stabilityai/TripoSR` fast feed-forward 3D generator...", flush=True)
             self.model = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", cache_dir=None).to(DEVICE)
             self.mode_used = "triposr_fast_3d"
         except Exception as e:
-            print(f"[!] TripoSR not installed ({e}); using fast RGB-D volumetric relief `.obj` builder.", flush=True)
+            print(f"[!] TripoSR unavailable ({e}); using fast RGB-D volumetric relief `.obj` builder.", flush=True)
             self.model = None
             self.mode_used = "geometric_relief_3d_fallback"
 
@@ -681,7 +735,14 @@ class CLIPMetricsScorer:
                 self.enc = CLIPVisionModelWithProjection.from_pretrained(
                     "h94/IP-Adapter", subfolder="models/image_encoder", torch_dtype=torch.float16
                 ).to(DEVICE).eval()
-                self.proc = CLIPImageProcessor.from_pretrained("h94/IP-Adapter", subfolder="models/image_encoder")
+                self.proc = CLIPImageProcessor(
+                    do_resize=True, size={"shortest_edge": 224},
+                    do_center_crop=True, crop_size={"height": 224, "width": 224},
+                    do_rescale=True, rescale_factor=1.0 / 255.0,
+                    do_normalize=True,
+                    image_mean=[0.48145466, 0.4578275, 0.40821073],
+                    image_std=[0.26862954, 0.26130258, 0.27577711],
+                )
         except Exception:
             pass
         try:
