@@ -126,6 +126,7 @@ def ensure_kaggle_runtime_deps():
     """Auto-installs lightweight Kaggle runtime packages & clones TripoSR if missing."""
     if not os.path.exists("/kaggle/working") or CFG.DIFF_BACKEND == "offline_fast":
         return
+    print("[Setup 1/2] Checking Kaggle dependencies...", flush=True)
     pkgs = [("diffusers", "diffusers"), ("transformers", "transformers"), ("accelerate", "accelerate"),
             ("rembg", "rembg"), ("onnxruntime", "onnxruntime"), ("trimesh", "trimesh"),
             ("einops", "einops"), ("omegaconf", "omegaconf"), ("lpips", "lpips")]
@@ -136,14 +137,19 @@ def ensure_kaggle_runtime_deps():
         except Exception:
             missing.append(pip_name)
     if missing:
-        print(f"[+] Installing Kaggle packages: {missing}", flush=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=False)
+        for i_p, pkg in enumerate(missing, 1):
+            print(f"    Installing [{i_p}/{len(missing)}] {pkg}...", flush=True)
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=False)
+    else:
+        print("    [✓] All Python packages already installed.", flush=True)
 
     if CFG.MESH_BACKEND == "auto_triposr":
         tsr_dir = "/kaggle/working/TripoSR"
         if not os.path.exists(tsr_dir):
-            print("[+] Cloning `VAST-AI-Research/TripoSR` for fast 1-2s 3D reconstruction...", flush=True)
+            print("[Setup 2/2] Cloning `VAST-AI-Research/TripoSR` for fast 3D reconstruction...", flush=True)
             subprocess.run(["git", "clone", "-q", "https://github.com/VAST-AI-Research/TripoSR.git", tsr_dir], check=False)
+        else:
+            print("[Setup 2/2] [✓] `TripoSR` repository already present.", flush=True)
         if os.path.exists(tsr_dir) and tsr_dir not in sys.path:
             sys.path.insert(0, tsr_dir)
 
@@ -707,8 +713,11 @@ class CLIPMetricsScorer:
 # ==============================================================================
 # 8. RUN 1-STEP DIFFUSION DISENTANGLEMENT + 3D PIPELINE + AUDIT
 # ==============================================================================
+print(f"\n[Model 1/3] Initializing 2D 1-step generator...", flush=True)
 GEN_ENGINE = OneStepEEGGenerator(backend=CFG.DIFF_BACKEND)
+print(f"[Model 2/3] Initializing CLIP + LPIPS metrics scorer...", flush=True)
 SCORER = CLIPMetricsScorer()
+print(f"[Model 3/3] Initializing 3D mesh reconstructor...", flush=True)
 MESH_ENGINE = Fast3DReconstructor(backend=CFG.MESH_BACKEND)
 
 print(f"\n[✓] Active 2D Generator : {GEN_ENGINE.mode_used} (steps={CFG.DIFF_STEPS})")
@@ -725,6 +734,12 @@ t_start_all = time.perf_counter()
 for idx, smp in enumerate(samples):
     shuf_smp = samples[shuffled_order[idx]]
     t0_asset = time.perf_counter()
+    pct = 100.0 * (idx + 1) / max(1, len(samples))
+    eta_str = "calc..."
+    if idx > 0:
+        avg_s = (t0_asset - t_start_all) / idx
+        eta_str = f"{(avg_s * (len(samples) - idx)) / 60.0:.1f}m"
+    print(f"  -> Starting Sample {idx+1:02d}/{len(samples):02d} ({pct:5.1f}% | ETA ~{eta_str}): True='{smp['true_name']}'...", flush=True)
 
     # [A] Pure EEG-Visual Only (Empty Prompt "" — tests direct EEG visual steering!)
     img_eeg_only = GEN_ENGINE.generate(smp["eeg_clip_scaled"], prompt="", seed=CFG.SEED + idx, sample=smp)

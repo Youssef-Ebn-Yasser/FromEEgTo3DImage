@@ -419,8 +419,10 @@ def build_clipH_targets():
             ).to(DEVICE).eval()
             proc = CLIPImageProcessor.from_pretrained("h94/IP-Adapter", subfolder="models/image_encoder")
             chunks = []
+            t_clip0 = time.time()
+            n_batches = (M_ALL + 63) // 64
             with torch.no_grad():
-                for k in range(0, M_ALL, 64):
+                for b_i, k in enumerate(range(0, M_ALL, 64), 1):
                     pils = []
                     for im in uniq_imgs[k : k + 64]:
                         p = IMG_PATHS[im]
@@ -428,6 +430,10 @@ def build_clipH_targets():
                     px = proc(images=pils, return_tensors="pt").pixel_values.to(DEVICE, dtype=torch.float16)
                     out = vis_enc(pixel_values=px).image_embeds.float().cpu()
                     chunks.append(out)
+                    if b_i == 1 or b_i == n_batches or b_i % max(1, n_batches // 5) == 0:
+                        el = time.time() - t_clip0
+                        eta = (el / b_i) * (n_batches - b_i)
+                        print(f"    [CLIP-H Encode] batch {b_i:02d}/{n_batches:02d} ({100.0*b_i/n_batches:5.1f}%) | elapsed={el:.1f}s | ETA={eta:.1f}s", flush=True)
             raw_emb = torch.cat(chunks, dim=0)
             norms = raw_emb.norm(dim=-1, keepdim=True).clamp(min=1e-6)
             normed = raw_emb / norms
@@ -862,11 +868,13 @@ def train_eeg_foundation():
     history = []
 
     print("\n[+] Training EEG Foundation Aligner (Single-Trial + Dynamic Trial Pooling)...", flush=True)
+    t_train_start = time.time()
+    step_log_every = max(1, CFG.STEPS_PER_EPOCH // 3)
     for epoch in range(1, CFG.EPOCHS + 1):
         t0 = time.time()
         model.train()
         loss_sum = 0.0
-        for _ in range(CFG.STEPS_PER_EPOCH):
+        for step_i in range(1, CFG.STEPS_PER_EPOCH + 1):
             # Sample unique training images -> sample 1..K trials per image
             picked_imgs = random.sample(tr_img_keys, min(CFG.BATCH_IMAGES, len(tr_img_keys)))
             # Single-trial batch + pooled batch together!
@@ -923,9 +931,13 @@ def train_eeg_foundation():
             scaler.update()
             scheduler.step()
             loss_sum += float(loss.item())
+            if step_i % step_log_every == 0 and step_i < CFG.STEPS_PER_EPOCH:
+                print(f"    Ep {epoch:02d}/{CFG.EPOCHS:02d} | step {step_i:02d}/{CFG.STEPS_PER_EPOCH:02d} ({100.0*step_i/CFG.STEPS_PER_EPOCH:4.0f}%) | avg_loss={loss_sum/step_i:.4f}", flush=True)
 
         val_m = evaluate_split(model, VA_IDX, split_name="Val")
         dt = time.time() - t0
+        elapsed_all = time.time() - t_train_start
+        eta_all_min = ((elapsed_all / epoch) * (CFG.EPOCHS - epoch)) / 60.0
         # Strict validation-only model selection
         val_score = 0.5 * val_m["single_trial_top1"] + 0.3 * val_m["pooled_top1"] + 0.2 * val_m["clip_r5"]
         history.append({"epoch": epoch, "loss": loss_sum / CFG.STEPS_PER_EPOCH, **val_m})
@@ -978,7 +990,7 @@ def train_eeg_foundation():
             mark = "  <-- [BEST VAL SAVED]"
 
         print(
-            f"  Ep {epoch:02d}/{CFG.EPOCHS:02d} ({dt:4.1f}s) | Loss={loss_sum/CFG.STEPS_PER_EPOCH:.4f} | "
+            f"  Ep {epoch:02d}/{CFG.EPOCHS:02d} ({dt:4.1f}s | ETA {eta_all_min:4.1f}m) | Loss={loss_sum/CFG.STEPS_PER_EPOCH:.4f} | "
             f"Val ST-Top1={val_m['single_trial_top1']:5.2f}% | Pool-Top1={val_m['pooled_top1']:5.2f}% | "
             f"CLIP R@5={val_m['clip_r5']:5.2f}%{mark}",
             flush=True,
