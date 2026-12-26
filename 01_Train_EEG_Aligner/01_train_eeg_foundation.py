@@ -190,14 +190,31 @@ def find_eeg_and_split_files():
     return eeg_file, split_file
 
 
-def resolve_image_path(img_name):
-    if not os.path.exists(CFG.IMAGE_DIR):
-        return None
-    p = os.path.join(CFG.IMAGE_DIR, img_name.split("_")[0], img_name + ".JPEG")
-    if os.path.exists(p):
-        return p
-    g = glob.glob(os.path.join(CFG.IMAGE_DIR, "**", img_name + ".*"), recursive=True)
-    return g[0] if g else None
+def build_image_index(needed_stems):
+    """Scans ImageNet / Kaggle dataset roots once to map image stems -> paths without slow per-image globs."""
+    needed = set(needed_stems)
+    found = {}
+    search_roots = [CFG.IMAGE_DIR, "/kaggle/input"]
+    img_exts = {".jpeg", ".jpg", ".png", ".webp"}
+    for root in search_roots:
+        if not root or not os.path.exists(root):
+            continue
+        for dp, _, fns in os.walk(root):
+            for fn in fns:
+                stem, ext = os.path.splitext(fn)
+                if ext.lower() in img_exts and stem in needed and stem not in found:
+                    found[stem] = os.path.join(dp, fn)
+                    if len(found) == len(needed):
+                        return found
+    return found
+
+
+def resolve_image_path(img_name, img_index):
+    if CFG.IMAGE_DIR and os.path.exists(CFG.IMAGE_DIR):
+        p = os.path.join(CFG.IMAGE_DIR, img_name.split("_")[0], img_name + ".JPEG")
+        if os.path.exists(p):
+            return p
+    return img_index.get(img_name, None)
 
 
 def load_eeg_dataset():
@@ -231,7 +248,20 @@ def load_eeg_dataset():
     SUB = np.array(subjs, dtype=np.int64)
 
     uniq_raw = sorted(set(IMG.tolist()))
-    img_paths = {u: resolve_image_path(names[u]) for u in uniq_raw}
+    # Fast direct check first; fall back to single-pass index if alternate Kaggle mount is used
+    img_paths = {}
+    missing_stems = []
+    for u in uniq_raw:
+        nm = names[u]
+        p = os.path.join(CFG.IMAGE_DIR, nm.split("_")[0], nm + ".JPEG") if os.path.exists(CFG.IMAGE_DIR) else None
+        if p and os.path.exists(p):
+            img_paths[u] = p
+        else:
+            missing_stems.append((u, nm))
+    if missing_stems:
+        idx_map = build_image_index([nm for _, nm in missing_stems])
+        for u, nm in missing_stems:
+            img_paths[u] = idx_map.get(nm, None)
     has_real_imgs = sum(1 for v in img_paths.values() if v is not None) > 0
 
     rows_by_img = defaultdict(list)

@@ -122,6 +122,34 @@ print(f"[✓] Diff Backend : {CFG.DIFF_BACKEND} | 3D Backend={CFG.MESH_BACKEND} 
 print("-" * 80, flush=True)
 
 
+def ensure_kaggle_runtime_deps():
+    """Auto-installs lightweight Kaggle runtime packages & clones TripoSR if missing."""
+    if not os.path.exists("/kaggle/working") or CFG.DIFF_BACKEND == "offline_fast":
+        return
+    pkgs = [("diffusers", "diffusers"), ("transformers", "transformers"), ("accelerate", "accelerate"),
+            ("rembg", "rembg"), ("onnxruntime", "onnxruntime"), ("trimesh", "trimesh"),
+            ("einops", "einops"), ("omegaconf", "omegaconf"), ("lpips", "lpips")]
+    missing = []
+    for pip_name, mod_name in pkgs:
+        try:
+            __import__(mod_name)
+        except Exception:
+            missing.append(pip_name)
+    if missing:
+        print(f"[+] Installing Kaggle packages: {missing}", flush=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=False)
+
+    if CFG.MESH_BACKEND == "auto_triposr":
+        tsr_dir = "/kaggle/working/TripoSR"
+        if not os.path.exists(tsr_dir):
+            print("[+] Cloning `VAST-AI-Research/TripoSR` for fast 1-2s 3D reconstruction...", flush=True)
+            subprocess.run(["git", "clone", "-q", "https://github.com/VAST-AI-Research/TripoSR.git", tsr_dir], check=False)
+        if os.path.exists(tsr_dir) and tsr_dir not in sys.path:
+            sys.path.insert(0, tsr_dir)
+
+
+ensure_kaggle_runtime_deps()
+
 # ==============================================================================
 # 2. SELF-CONTAINED EEG MODEL LOADER (MATCHES CELL 1 EXACTLY)
 # ==============================================================================
@@ -445,15 +473,27 @@ class OneStepEEGGenerator:
         # Expected shape by diffusers IP-Adapter without CFG: (batch=1, num_images=1, dim=1024)
         pos_emb = eeg_clip_scaled.to(device=DEVICE, dtype=torch.float16).view(1, 1, -1)
         gen = torch.Generator(DEVICE).manual_seed(seed)
-        out = self.pipe(
-            prompt=prompt,
-            ip_adapter_image_embeds=[pos_emb],
-            num_inference_steps=max(1, CFG.DIFF_STEPS),
-            guidance_scale=0.0,
-            height=CFG.IMG_RES,
-            width=CFG.IMG_RES,
-            generator=gen,
-        )
+        try:
+            out = self.pipe(
+                prompt=prompt,
+                ip_adapter_image_embeds=[pos_emb],
+                num_inference_steps=max(1, CFG.DIFF_STEPS),
+                guidance_scale=0.0,
+                height=CFG.IMG_RES,
+                width=CFG.IMG_RES,
+                generator=gen,
+            )
+        except Exception:
+            # Compatibility fallback for diffusers versions expecting 2D (1, 1024)
+            out = self.pipe(
+                prompt=prompt,
+                ip_adapter_image_embeds=[pos_emb.squeeze(1)],
+                num_inference_steps=max(1, CFG.DIFF_STEPS),
+                guidance_scale=0.0,
+                height=CFG.IMG_RES,
+                width=CFG.IMG_RES,
+                generator=gen,
+            )
         return out.images[0]
 
 

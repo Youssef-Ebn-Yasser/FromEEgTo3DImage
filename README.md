@@ -41,15 +41,14 @@ Attach `evolutionaw/eegcvpr40` (and optionally ImageNet JPEGs) with **GPU T4 / P
 
 ### Kaggle Cell 1 (Train EEG Foundation Aligner)
 ```python
-%run /path/to/FromEEgTo3DImage/01_Train_EEG_Aligner/01_train_eeg_foundation.py
+!git clone -q https://github.com/Youssef-Ebn-Yasser/FromEEgTo3DImage.git
+%run FromEEgTo3DImage/01_Train_EEG_Aligner/01_train_eeg_foundation.py
 ```
 
 ### Kaggle Cell 2 (1-Step 2D -> Foreground Isolation -> 3D + Evaluation)
 ```python
-# Optional once on Kaggle if you want TripoSR + rembg + diffusers enabled:
-# !pip install -q diffusers transformers accelerate rembg lpips
-
-%run /path/to/FromEEgTo3DImage/02_OneStep_2D_to_3D_Eval/02_1step_2d_to_3d_eval.py
+# Automatically installs diffusers/rembg/trimesh and clones TripoSR on Kaggle if missing
+%run FromEEgTo3DImage/02_OneStep_2D_to_3D_Eval/02_1step_2d_to_3d_eval.py
 ```
 
 ### Optional Environment Toggles
